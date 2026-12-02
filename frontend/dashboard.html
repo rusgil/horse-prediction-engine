@@ -592,7 +592,7 @@
     document.getElementById('panelIntegrity').style.display = tab === 'integrity' ? '' : 'none';
     document.getElementById('panelSecurity').style.display = tab === 'security' ? '' : 'none';
     if (tab === 'exotic' && !exoticBacktestLoaded) loadExoticBacktest();
-    if (tab === 'modelhealth' && !modelHealthLoaded) { modelHealthLoaded = true; loadSharpLab(); loadCalibration(); }
+    if (tab === 'modelhealth' && !modelHealthLoaded) { modelHealthLoaded = true; loadSharpLab(); loadCalibration(); loadShade(); }
     if (tab === 'reviews' && !reviewsLoaded) loadReviews();
     if (tab === 'quality' && !qualityLoaded) loadQuality();
     if (tab === 'followups' && !followUpsLoaded) loadFollowUps();
@@ -3123,6 +3123,16 @@ export CRON_SECRET='&lt;your CRON_SECRET&gt;'
           <span class="btn-status" id="calibStatus"></span>
         </div>
         <div id="calibrationContent" style="font-size:0.8rem;color:var(--text-dim)">Loading calibration…</div>
+      </div>
+      <div class="section" id="shadeSection">
+        <div class="section-title">🧪 Calibration Shading — Crucible (propose → promote)
+          <span style="font-size:0.65rem;color:var(--text-dim);font-weight:400;margin-left:8px">segment win% blended toward market · you promote · goes live date-versioned</span>
+        </div>
+        <div class="action-bar" style="margin:6px 0 10px">
+          <button class="btn teal" id="shadeScanBtn" onclick="runShadeScan()">Scan for candidates</button>
+          <span class="btn-status" id="shadeStatus"></span>
+        </div>
+        <div id="shadeContent" style="font-size:0.8rem;color:var(--text-dim)">Loading rules…</div>
       </div>`;
   }
 
@@ -3266,6 +3276,79 @@ export CRON_SECRET='&lt;your CRON_SECRET&gt;'
       if (btn) btn.disabled = false;
       setTimeout(() => { if (st) st.textContent = ''; }, 4000);
     }
+  }
+
+  /* ── Calibration Shading (Crucible): candidate rules → promote/reject ── */
+  function renderShade(d) {
+    const pct = v => (v == null ? '—' : (+v).toFixed(1) + '%');
+    const cand = d.candidates || [], act = d.active || [], hist = d.history || [];
+    const evid = r => `${r.dimension}=${escHtml(r.bucket)} · pred ${pct(r.predicted_win_pct)} → actual ${pct(r.actual_win_pct)} (ratio ${r.ratio ?? '—'}×, train ${r.train_ratio ?? '—'}× / test ${r.test_ratio ?? '—'}×) · n=${r.n ?? '—'} · ${r.window_days ?? '—'}d`;
+    let html = '';
+    if (act.length) {
+      html += `<div style="margin-bottom:10px"><b style="color:var(--mint,#22c55e)">● Active (${act.length})</b></div>`;
+      html += act.map(r => `<div style="margin:0 0 8px;padding:8px 10px;border-left:3px solid var(--mint,#22c55e);background:rgba(34,197,94,0.06)">
+        <div><b>${r.dimension}=${escHtml(r.bucket)}</b> — blend ${(r.blend_weight*100).toFixed(0)}% toward market · live from ${r.go_live_date || '—'}
+          <button class="btn" style="padding:2px 8px;font-size:0.68rem;margin-left:8px" onclick="rejectShade(${r.id})">Retire</button></div>
+        <div style="font-size:0.68rem;color:var(--text-dim);margin-top:3px">${evid(r)}</div></div>`).join('');
+    }
+    if (cand.length) {
+      html += `<div style="margin:12px 0 8px"><b style="color:var(--amber,#f59e0b)">⬦ Candidates awaiting your decision (${cand.length})</b></div>`;
+      html += cand.map(r => `<div style="margin:0 0 8px;padding:8px 10px;border-left:3px solid var(--amber,#f59e0b);background:rgba(245,158,11,0.06)">
+        <div><b>${r.dimension}=${escHtml(r.bucket)}</b> — proposed blend ${(r.blend_weight*100).toFixed(0)}% toward market
+          <button class="btn teal" style="padding:2px 10px;font-size:0.68rem;margin-left:8px" onclick="promoteShade(${r.id})">Promote</button>
+          <button class="btn" style="padding:2px 8px;font-size:0.68rem;margin-left:4px" onclick="rejectShade(${r.id})">Reject</button></div>
+        <div style="font-size:0.68rem;color:var(--text-dim);margin-top:3px">${evid(r)}</div></div>`).join('');
+    }
+    if (!act.length && !cand.length) {
+      html += `<div style="color:var(--text-muted)">No active rules or candidates. Click <b>Scan for candidates</b> (or it runs Sun 6:45am). Only segments that OOS-confirm in both walk-forward halves, clear the n-floor, and use a supported dimension are proposed.</div>`;
+    }
+    if (hist.length) {
+      html += `<div style="margin-top:10px;font-size:0.68rem;color:var(--text-dim)">Past: ${hist.slice(0,6).map(r => `${r.dimension}=${escHtml(r.bucket)} (${r.status})`).join(' · ')}</div>`;
+    }
+    html += `<div style="margin-top:8px;font-size:0.66rem;color:var(--text-muted)">Promote blends the rank-1 win% toward the market price in that segment, date-versioned from today (history unchanged). Blending toward market is self-limiting — it corrects under-confidence without inflating the HOT tier. The stored win% stays raw, so the drift monitor keeps measuring the true model.</div>`;
+    return html;
+  }
+  async function loadShade() {
+    const target = document.getElementById('shadeContent');
+    if (!target) return;
+    try {
+      const res = await fetch(`${API}/api/admin/calibration-shade`, { headers: { 'x-cron-secret': adminSecret } });
+      if (!res.ok) { target.innerHTML = `<div style="color:var(--text-muted)">Could not load (${res.status})</div>`; return; }
+      target.innerHTML = renderShade(await res.json());
+    } catch (e) {
+      target.innerHTML = `<div style="color:var(--text-muted)">Could not load — ${escHtml(e.message)}</div>`;
+    }
+  }
+  async function runShadeScan() {
+    const btn = document.getElementById('shadeScanBtn'), st = document.getElementById('shadeStatus');
+    if (btn) btn.disabled = true;
+    if (st) st.textContent = 'Scanning 180 days…';
+    try {
+      const res = await fetch(`${API}/api/admin/calibration-shade/scan?days=180`, { method: 'POST', headers: { 'x-cron-secret': adminSecret } });
+      const j = res.ok ? await res.json() : null;
+      if (st) st.textContent = j ? `Done — ${j.candidates_created} new candidate(s)` : `Failed (${res.status})`;
+      await loadShade();
+    } catch (e) { if (st) st.textContent = 'Error: ' + e.message; }
+    finally { if (btn) btn.disabled = false; setTimeout(() => { if (st) st.textContent = ''; }, 5000); }
+  }
+  async function promoteShade(id) {
+    const st = document.getElementById('shadeStatus');
+    if (st) st.textContent = 'Promoting…';
+    try {
+      const res = await fetch(`${API}/api/admin/calibration-shade/${id}/promote`, { method: 'POST', headers: { 'x-cron-secret': adminSecret } });
+      if (st) st.textContent = res.ok ? 'Promoted — live from today.' : `Failed (${res.status}): ${(await res.json()).detail || ''}`;
+      await loadShade();
+    } catch (e) { if (st) st.textContent = 'Error: ' + e.message; }
+    finally { setTimeout(() => { if (st) st.textContent = ''; }, 5000); }
+  }
+  async function rejectShade(id) {
+    const st = document.getElementById('shadeStatus');
+    try {
+      const res = await fetch(`${API}/api/admin/calibration-shade/${id}/reject`, { method: 'POST', headers: { 'x-cron-secret': adminSecret } });
+      if (st) st.textContent = res.ok ? 'Done.' : `Failed (${res.status})`;
+      await loadShade();
+    } catch (e) { if (st) st.textContent = 'Error: ' + e.message; }
+    finally { setTimeout(() => { if (st) st.textContent = ''; }, 4000); }
   }
 
   // Tiny escape used by loadTomorrowPicks — the rest of the dashboard uses
