@@ -583,6 +583,35 @@ class CalibrationSnapshotRow(Base):
     bands_json = Column(Text, nullable=True)   # per-band [{band,n,predicted,actual,gap}]
 
 
+class CalibrationShadeRuleRow(Base):
+    """A segment confidence-shading rule — the "act" half of the Crucible. The
+    segment-calibration-scan proposes a `candidate`; a human promotes it in the
+    Model Health tab (-> `active`, go_live_date set); serving code then blends the
+    rank-1 win_prob toward market in that segment from go_live_date forward.
+    Mirrors the Sharp Lab's propose-then-promote flow. Append-only (status moves
+    candidate -> active | rejected; an active rule is superseded, not deleted)."""
+    __tablename__ = "calibration_shade_rules"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    dimension = Column(String)                 # race_no | field_size | venue_tier
+    bucket = Column(String)                    # e.g. "R1-3"
+    blend_weight = Column(Float)               # w toward market (0..0.6 capped)
+    status = Column(String, default="candidate", index=True)  # candidate|active|rejected|superseded
+    go_live_date = Column(String, nullable=True)   # YYYY-MM-DD, set on promote (date-versioned)
+    promoted_at = Column(DateTime, nullable=True)
+    # Evidence snapshot from the scan that proposed it:
+    window_days = Column(Integer, nullable=True)
+    n = Column(Integer, nullable=True)
+    predicted_win_pct = Column(Float, nullable=True)
+    actual_win_pct = Column(Float, nullable=True)
+    ratio = Column(Float, nullable=True)
+    train_ratio = Column(Float, nullable=True)
+    test_ratio = Column(Float, nullable=True)
+    gap_pp = Column(Float, nullable=True)
+    note = Column(Text, nullable=True)
+
+
 class RaCalendarCacheRow(Base):
     """Persistent cache for RA Calendar.aspx HTML + the slug→ra_key map
     it produces. Survives Railway redeploys so we don't fanout 32 RA
