@@ -66,6 +66,7 @@ from horse_engine.models.database import (
     PredictionPickChangeRow,
     SharpSliceScanRow,
     CalibrationSnapshotRow,
+    CalibrationShadeRuleRow,
     RacePredictionRow,
     WinCalibrationCurveRow,
     init_db,
@@ -4758,6 +4759,10 @@ async def lifespan(app: FastAPI):
     # (just after the slice scan, before the 8am about-stats refresh).
     scheduler.add_job(_scheduled_calibration_snapshot,
                       CronTrigger(day_of_week="sun", hour=6, minute=30, timezone="Australia/Sydney"))
+    # Weekly Crucible shade-candidate scan — proposes segment confidence-shading
+    # rules for human promotion in Model Health. Sun 6:45am AEST.
+    scheduler.add_job(_scheduled_shade_candidate_scan,
+                      CronTrigger(day_of_week="sun", hour=6, minute=45, timezone="Australia/Sydney"))
     # Every 90s base + 1-60s random delay = 91-150s between fires.
     # The variable interval is deliberate: makes our request pattern less
     # WAF-friendly-to-detect (RA blocked us when we hit them on an exact
@@ -16309,6 +16314,164 @@ async def admin_run_calibration_drift(days: int = Query(28, ge=7, le=180),
     return await _run_calibration_snapshot(days=days)
 
 
+# ── Crucible: segment confidence-shading (propose → human-promote) ──────────
+# The segment-calibration-scan proposes candidate shade rules for OOS-confirmed
+# mis-calibrated segments; a human promotes one in the Model Health tab; promoted
+# rules blend the rank-1 win_prob TOWARD market in that segment from go_live_date
+# forward (date-versioned). Mirrors the Sharp Lab — machines propose, human gates,
+# nothing auto-applies. See horse_engine/calibration_shade.py.
+_SHADE_MIN_N = 500          # min segment n to propose a rule
+_SHADE_MIN_RATIO_OFF = 0.15 # |actual/predicted - 1| must be at least this
+_SHADE_DEFAULT_W = 0.35     # fallback blend weight toward market
+
+
+def _shade_blend_for(ratio):
+    """Bigger miscalibration → slightly more blend, clamped to [0.25, 0.50]."""
+    try:
+        off = abs(float(ratio) - 1.0)
+    except (TypeError, ValueError):
+        return _SHADE_DEFAULT_W
+    return round(min(0.50, max(0.25, 0.25 + off)), 2)
+
+
+async def _sync_shade_candidates(days: int = 180) -> dict:
+    """Run the segment scan and upsert a candidate rule per OOS-confirmed,
+    promotable, non-thin segment. Never touches active/rejected rules."""
+    from horse_engine.calibration_shade import SUPPORTED_DIMENSIONS
+    scan = await segment_calibration_scan(days=days, include_backfill=True,
+                                          x_cron_secret=settings.cron_secret)
+    confirmed = scan.get("oos_confirmed") or []
+    created, skipped = 0, []
+    async with get_session() as session:
+        existing = (await session.execute(
+            select(CalibrationShadeRuleRow)
+            .where(CalibrationShadeRuleRow.status.in_(["candidate", "active"]))
+        )).scalars().all()
+        have = {(r.dimension, r.bucket) for r in existing}
+        for seg in confirmed:
+            dim, bkt = seg.get("dimension"), seg.get("bucket")
+            n, ratio = seg.get("n") or 0, seg.get("ratio") or 1.0
+            if dim not in SUPPORTED_DIMENSIONS:
+                skipped.append(f"{dim}:{bkt} (dimension not promotable)"); continue
+            if n < _SHADE_MIN_N or abs(ratio - 1.0) < _SHADE_MIN_RATIO_OFF:
+                skipped.append(f"{dim}:{bkt} (n={n} ratio={ratio} below floor)"); continue
+            if (dim, bkt) in have:
+                continue  # already proposed or live
+            session.add(CalibrationShadeRuleRow(
+                dimension=dim, bucket=bkt, blend_weight=_shade_blend_for(ratio),
+                status="candidate", window_days=days, n=n,
+                predicted_win_pct=seg.get("predicted_win_pct"),
+                actual_win_pct=seg.get("actual_win_pct"), ratio=ratio,
+                train_ratio=seg.get("train_ratio"), test_ratio=seg.get("test_ratio"),
+                gap_pp=seg.get("gap_pp"),
+                note="auto-proposed by Crucible scan (OOS-confirmed in both walk-forward halves)",
+            ))
+            created += 1
+        await session.commit()
+    return {"candidates_created": created, "oos_confirmed": len(confirmed), "skipped": skipped}
+
+
+async def _active_shade_rules() -> list:
+    """Active rules as plain dicts for the serving-time shade helper."""
+    async with get_session() as session:
+        rows = (await session.execute(
+            select(CalibrationShadeRuleRow).where(CalibrationShadeRuleRow.status == "active")
+        )).scalars().all()
+    return [{"dimension": r.dimension, "bucket": r.bucket,
+             "blend_weight": r.blend_weight, "go_live_date": r.go_live_date} for r in rows]
+
+
+async def _scheduled_shade_candidate_scan():
+    """Weekly: refresh the candidate shade rules from the Crucible scan."""
+    try:
+        res = await _sync_shade_candidates(days=180)
+        log.info("[crucible-shade] created=%s confirmed=%s skipped=%s",
+                 res.get("candidates_created"), res.get("oos_confirmed"), res.get("skipped"))
+    except Exception as e:
+        log.exception("[crucible-shade] candidate scan failed: %s", e)
+
+
+def _serialize_shade_rule(r) -> dict:
+    return {
+        "id": r.id, "created_at": r.created_at.isoformat() if r.created_at else None,
+        "dimension": r.dimension, "bucket": r.bucket, "blend_weight": r.blend_weight,
+        "status": r.status, "go_live_date": r.go_live_date,
+        "promoted_at": r.promoted_at.isoformat() if r.promoted_at else None,
+        "window_days": r.window_days, "n": r.n,
+        "predicted_win_pct": r.predicted_win_pct, "actual_win_pct": r.actual_win_pct,
+        "ratio": r.ratio, "train_ratio": r.train_ratio, "test_ratio": r.test_ratio,
+        "gap_pp": r.gap_pp, "note": r.note,
+    }
+
+
+@app.get("/api/admin/calibration-shade")
+async def admin_calibration_shade(x_cron_secret: Optional[str] = Header(None)):
+    """Candidate / active / past shade rules for the Model Health tab."""
+    _check_admin(x_cron_secret)
+    async with get_session() as session:
+        rows = (await session.execute(
+            select(CalibrationShadeRuleRow).order_by(CalibrationShadeRuleRow.created_at.desc()).limit(60)
+        )).scalars().all()
+    rules = [_serialize_shade_rule(r) for r in rows]
+    return {
+        "candidates": [r for r in rules if r["status"] == "candidate"],
+        "active": [r for r in rules if r["status"] == "active"],
+        "history": [r for r in rules if r["status"] in ("rejected", "superseded")],
+    }
+
+
+@app.post("/api/admin/calibration-shade/scan")
+async def admin_shade_scan(days: int = Query(180, ge=30, le=365),
+                           x_cron_secret: Optional[str] = Header(None)):
+    """Refresh candidate shade rules from the Crucible scan now."""
+    _check_admin(x_cron_secret)
+    return await _sync_shade_candidates(days=days)
+
+
+@app.post("/api/admin/calibration-shade/{rule_id}/promote")
+async def admin_shade_promote(rule_id: int, x_cron_secret: Optional[str] = Header(None)):
+    """Promote a candidate rule to active, date-versioned from today."""
+    _check_admin(x_cron_secret)
+    from horse_engine.calibration_shade import SUPPORTED_DIMENSIONS
+    async with get_session() as session:
+        rule = (await session.execute(
+            select(CalibrationShadeRuleRow).where(CalibrationShadeRuleRow.id == rule_id)
+        )).scalar_one_or_none()
+        if not rule:
+            raise HTTPException(status_code=404, detail="rule not found")
+        if rule.status != "candidate":
+            raise HTTPException(status_code=400, detail=f"rule is '{rule.status}', not a candidate")
+        if rule.dimension not in SUPPORTED_DIMENSIONS:
+            raise HTTPException(status_code=400, detail=f"dimension '{rule.dimension}' has no serving matcher")
+        for other in (await session.execute(
+            select(CalibrationShadeRuleRow)
+            .where(CalibrationShadeRuleRow.status == "active")
+            .where(CalibrationShadeRuleRow.dimension == rule.dimension)
+            .where(CalibrationShadeRuleRow.bucket == rule.bucket)
+        )).scalars().all():
+            other.status = "superseded"
+        rule.status = "active"
+        rule.go_live_date = _today_aest().isoformat()
+        rule.promoted_at = datetime.utcnow()
+        await session.commit()
+        return _serialize_shade_rule(rule)
+
+
+@app.post("/api/admin/calibration-shade/{rule_id}/reject")
+async def admin_shade_reject(rule_id: int, x_cron_secret: Optional[str] = Header(None)):
+    """Reject a candidate (or retire an active) shade rule."""
+    _check_admin(x_cron_secret)
+    async with get_session() as session:
+        rule = (await session.execute(
+            select(CalibrationShadeRuleRow).where(CalibrationShadeRuleRow.id == rule_id)
+        )).scalar_one_or_none()
+        if not rule:
+            raise HTTPException(status_code=404, detail="rule not found")
+        rule.status = "rejected"
+        await session.commit()
+        return _serialize_shade_rule(rule)
+
+
 @app.post("/api/admin/backfill-field-size")
 async def backfill_field_size(
     days: int = Query(90, ge=1, le=365),
@@ -24767,8 +24930,12 @@ async def get_meeting(race_date: str, venue_code: str):
     # late country fields); instead we surface a "place play" — our top pick
     # PLACES (pays) ~43% of the time there. Mirrors the /api/edge computation.
     from horse_engine.bets import is_metro_venue
+    from horse_engine.calibration_shade import shade_win_prob
     _mtg_max_rn = max((r["race_number"] for r in race_list), default=0)
     _mtg_nonmetro = not is_metro_venue(venue_code)
+    # Promoted segment confidence-shading rules (Crucible). Empty → no-op, so this
+    # changes nothing until a rule is promoted in Model Health.
+    _shade_rules = await _active_shade_rules()
 
     for r in race_list:
         rid = r["race_id"]
@@ -24789,13 +24956,22 @@ async def get_meeting(race_date: str, venue_code: str):
             _is_sharp = False
         # Derived runner count (RacePredictionRow.field_size is often null).
         _fsz = field_count.get(rid) or r.get("field_size")
+        # Segment confidence-shading: blend the displayed rank-1 win% toward market
+        # for any promoted segment this race is in (date-versioned). No-op when no
+        # rule is active. The STORED win_prob stays raw, so the calibration monitor
+        # keeps measuring the true model — only the displayed number is corrected.
+        _shaded_wp = shade_win_prob(
+            top_win_probs.get(rid), top_pick_odds.get(rid), _shade_rules,
+            race_number=r.get("race_number"),
+            field_size=(_fsz if isinstance(_fsz, int) else None),
+            is_metro=(not _mtg_nonmetro), race_date=race_date)
         races_out.append({
             **r,
             "enriched_at": enriched_rows.get(rid).isoformat() if enriched_rows.get(rid) else None,
             "model_correct": _model_correct(rid),
             "model_placed": _model_placed(rid),
             "top_pick_position": _pick_position(rid),
-            "top_win_probability": top_win_probs.get(rid),
+            "top_win_probability": _shaded_wp,
             "top_place_probability": top_place_probs.get(rid),
             "rank2_win_probability": rank2_win_probs.get(rid),
             "rank3_win_probability": rank3_win_probs.get(rid),
