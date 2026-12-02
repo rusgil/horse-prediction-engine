@@ -24776,7 +24776,16 @@ async def get_meeting(race_date: str, venue_code: str):
             _mtg_nonmetro and _mtg_max_rn >= 5 and r["race_number"] >= _mtg_max_rn - 1
         )
         _is_sharp = is_sharp_map.get(rid)
-        if _late_nonmetro:
+        # Late-non-metro strips Sharp ONLY in the legacy win_prob era — there our
+        # rank-1 WIN pick was near-random in weak late country fields. From the
+        # odds-gate go-live, Sharp = a short-priced market FAVOURITE in a small-to-
+        # mid field; the market's price already says it's not random, so a late
+        # country race that clears the odds gate IS Sharp. Stripping it here is what
+        # made get_meeting's Sharp set disagree with the /api/performance day-stat
+        # (2026-12-01 taree R6: odds 1.55, field 10, won — counted by the strip,
+        # wrongly dropped here, so the tiles didn't sum to the strip).
+        _late_nonmetro_legacy = _late_nonmetro and (race_date < _SHARP_GATE_ODDS_FROM)
+        if _late_nonmetro_legacy:
             _is_sharp = False
         # Derived runner count (RacePredictionRow.field_size is often null).
         _fsz = field_count.get(rid) or r.get("field_size")
@@ -24806,10 +24815,10 @@ async def get_meeting(race_date: str, venue_code: str):
                 "horse_name": top_picks.get(rid),
                 "paid_place_pct": LATE_COUNTRY_PLACE_STRIKE_PCT,
                 "reason": "late_country",
-            } if _late_nonmetro and top_picks.get(rid) else None),
+            } if _late_nonmetro and not _is_sharp and top_picks.get(rid) else None),
             # FLYER — honest -EV flutter on 8+ late country fields (frontend picks
             # the $10-13 runner from the field it loads). See LATE_COUNTRY_FLYER.
-            "flyer": (LATE_COUNTRY_FLYER if _late_nonmetro and isinstance(_fsz, int)
+            "flyer": (LATE_COUNTRY_FLYER if _late_nonmetro and not _is_sharp and isinstance(_fsz, int)
                       and _fsz >= LATE_COUNTRY_FLYER["min_field"] else None),
         })
 
