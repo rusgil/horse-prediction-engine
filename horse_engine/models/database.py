@@ -564,6 +564,25 @@ class SharpSliceScanRow(Base):
     candidates_json = Column(Text, nullable=True)      # top-N ranked survivors
 
 
+class CalibrationSnapshotRow(Base):
+    """One row per weekly calibration snapshot — predicted vs actual win% for the
+    model's rank-1 pick, bucketed by confidence band, over a trailing window.
+    ECE (expected calibration error) is the headline number; its week-over-week
+    trend is the model-drift signal. Read by the admin dashboard. Append-only."""
+    __tablename__ = "calibration_snapshots"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ran_at = Column(DateTime, default=datetime.utcnow, index=True)
+    window_days = Column(Integer)
+    n_picks = Column(Integer)                  # settled rank-1 picks scored
+    ece = Column(Float, nullable=True)         # expected calibration error (pp), n-weighted mean |pred-actual|
+    overconfidence_pp = Column(Float, nullable=True)  # mean(predicted) - mean(actual); +ve = overconfident
+    brier = Column(Float, nullable=True)       # Brier score (mean (p - outcome)^2), lower = sharper+calibrated
+    verdict = Column(String, nullable=True)    # well_calibrated | watch | drift_warning | insufficient_data
+    drift_note = Column(Text, nullable=True)   # short human-readable comparison to prior snapshots
+    bands_json = Column(Text, nullable=True)   # per-band [{band,n,predicted,actual,gap}]
+
+
 class RaCalendarCacheRow(Base):
     """Persistent cache for RA Calendar.aspx HTML + the slug→ra_key map
     it produces. Survives Railway redeploys so we don't fanout 32 RA
