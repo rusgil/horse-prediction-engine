@@ -1513,6 +1513,7 @@
     // ready when the user clicks Exotics.
     loadLabStats();
     loadSharpLab();
+    loadCalibration();
   }
 
   /* ═══════════════════════════════════════════════════════
@@ -2330,6 +2331,16 @@ export CRON_SECRET='&lt;your CRON_SECRET&gt;'
           <span class="btn-status" id="sharpScanStatus"></span>
         </div>
         <div id="sharpLabContent" style="font-size:0.8rem;color:var(--text-dim)">Loading scan…</div>
+      </div>
+      <div class="section" id="calibrationSection">
+        <div class="section-title">📐 Calibration Drift — predicted vs actual win %
+          <span style="font-size:0.65rem;color:var(--text-dim);font-weight:400;margin-left:8px">ECE trend = model-drift signal · 28-day window · runs Sun 6:30am</span>
+        </div>
+        <div class="action-bar" style="margin:6px 0 10px">
+          <button class="btn teal" id="calibBtn" onclick="runCalibration()">Run snapshot now</button>
+          <span class="btn-status" id="calibStatus"></span>
+        </div>
+        <div id="calibrationContent" style="font-size:0.8rem;color:var(--text-dim)">Loading calibration…</div>
       </div>
       <div class="action-bar">
         <button class="btn" id="eReenrichBtn" onclick="triggerReenrich('eReenrichBtn', 'exoticStatus')">Re-enrich Today</button>
@@ -3161,6 +3172,80 @@ export CRON_SECRET='&lt;your CRON_SECRET&gt;'
       const res = await fetch(`${API}/api/admin/sharp-slice-scan/run?days=180`, { method: 'POST', headers: { 'x-cron-secret': adminSecret } });
       if (st) st.textContent = res.ok ? 'Done.' : `Failed (${res.status})`;
       await loadSharpLab();
+    } catch (e) {
+      if (st) st.textContent = 'Error: ' + e.message;
+    } finally {
+      if (btn) btn.disabled = false;
+      setTimeout(() => { if (st) st.textContent = ''; }, 4000);
+    }
+  }
+
+  /* ── Calibration drift: predicted vs actual win% by band ── */
+  function renderCalibration(d) {
+    const L = d && d.latest;
+    if (!L) return '<div style="color:var(--text-muted)">No snapshot yet. Click <b>Run snapshot now</b>, or it runs automatically Sun 6:30am AEST.</div>';
+    const ran = L.ran_at ? new Date(L.ran_at + (L.ran_at.includes('Z') ? '' : 'Z')).toLocaleString('en-AU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'Australia/Sydney' }) : '—';
+    const vmap = {
+      well_calibrated: ['✓ Well calibrated', 'var(--mint,#22c55e)'],
+      watch: ['● Watch', 'var(--amber,#f59e0b)'],
+      drift_warning: ['⚠️ Drift warning', 'var(--red,#ef4444)'],
+      insufficient_data: ['— Not enough data', 'var(--text-dim)'],
+    };
+    const [vlabel, vcol] = vmap[L.verdict] || [L.verdict || '—', 'var(--text-dim)'];
+    const pct = v => (v == null ? '—' : (+v).toFixed(1) + '%');
+    const oc = L.overconfidence_pp;
+    const rows = (L.bands || []).map(b => {
+      if (!b.n) return `<tr style="opacity:.4"><td style="text-align:left">${b.band}</td><td>0</td><td>—</td><td>—</td><td>—</td></tr>`;
+      const gcol = Math.abs(b.gap) <= 3 ? 'var(--mint,#22c55e)' : Math.abs(b.gap) <= 7 ? 'var(--amber,#f59e0b)' : 'var(--red,#ef4444)';
+      return `<tr>
+        <td style="text-align:left">${b.band}</td><td>${b.n}</td>
+        <td>${pct(b.predicted)}</td><td>${pct(b.actual)}</td>
+        <td style="color:${gcol};font-weight:600">${b.gap > 0 ? '+' : ''}${b.gap}pp</td></tr>`;
+    }).join('');
+    // ECE trend (oldest→newest) so a rise is visible left→right.
+    const hist = (d.history || []).slice().reverse().filter(h => h.ece != null);
+    const spark = hist.map(h => {
+      const col = h.verdict === 'drift_warning' ? 'var(--red,#ef4444)' : h.verdict === 'watch' ? 'var(--amber,#f59e0b)' : 'var(--mint,#22c55e)';
+      return `<span title="${h.ran_at ? h.ran_at.slice(0, 10) : ''}: ECE ${h.ece}pp" style="color:${col}">${(+h.ece).toFixed(1)}</span>`;
+    }).join(' <span style="color:var(--text-muted)">→</span> ');
+    return `
+      <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:baseline;margin-bottom:10px">
+        <div><b style="color:${vcol}">${vlabel}</b></div>
+        <div style="color:var(--text-dim)">Last run: <b style="color:var(--text)">${ran}</b></div>
+        <div style="color:var(--text-dim)">${L.window_days}d · ${L.n_picks} picks</div>
+      </div>
+      <div style="display:flex;gap:24px;flex-wrap:wrap;margin-bottom:12px">
+        <div><b>ECE ${L.ece == null ? '—' : (+L.ece).toFixed(1) + 'pp'}</b> <span style="color:var(--text-dim)">(calibration error — lower is better; &lt;4 good)</span></div>
+        <div>Bias: <b style="color:${(oc || 0) > 3 ? 'var(--red,#ef4444)' : (oc || 0) < -3 ? 'var(--amber,#f59e0b)' : 'var(--mint,#22c55e)'}">${oc == null ? '—' : (oc > 0 ? '+' : '') + oc + 'pp'}</b> <span style="color:var(--text-dim)">${(oc || 0) > 0 ? '(overconfident)' : (oc || 0) < 0 ? '(underconfident)' : ''}</span></div>
+        ${L.brier != null ? `<div style="color:var(--text-dim)">Brier ${(+L.brier).toFixed(3)}</div>` : ''}
+      </div>
+      <div style="color:var(--text-dim);margin-bottom:10px">${L.drift_note ? escHtml(L.drift_note) : ''}</div>
+      <div style="overflow-x:auto"><table class="mini-table" style="width:100%;font-size:0.75rem;border-collapse:collapse">
+        <thead><tr style="color:var(--text-dim);text-align:center">
+          <th style="text-align:left">predicted band</th><th>n</th><th>predicted</th><th>actual won</th><th>gap</th>
+        </tr></thead><tbody style="text-align:center">${rows}</tbody></table></div>
+      ${spark ? `<div style="margin-top:10px;font-size:0.72rem;color:var(--text-dim)">ECE trend (old→new): ${spark}</div>` : ''}
+      <div style="margin-top:8px;font-size:0.66rem;color:var(--text-muted)">Each week, every settled rank-1 pick is bucketed by its predicted win%; "gap" is actual − predicted. A healthy model hugs 0 (ECE 2–4pp). A sustained ECE rise, or bias turning strongly +ve (overconfident), is the drift alarm — the signal that eroded the old win_prob Sharp gate.</div>`;
+  }
+  async function loadCalibration() {
+    const target = document.getElementById('calibrationContent');
+    if (!target) return;
+    try {
+      const res = await fetch(`${API}/api/admin/calibration-drift?history=10`, { headers: { 'x-cron-secret': adminSecret } });
+      if (!res.ok) { target.innerHTML = `<div style="color:var(--text-muted)">Could not load (${res.status})</div>`; return; }
+      target.innerHTML = renderCalibration(await res.json());
+    } catch (e) {
+      target.innerHTML = `<div style="color:var(--text-muted)">Could not load — ${escHtml(e.message)}</div>`;
+    }
+  }
+  async function runCalibration() {
+    const btn = document.getElementById('calibBtn'), st = document.getElementById('calibStatus');
+    if (btn) btn.disabled = true;
+    if (st) st.textContent = 'Computing 28 days…';
+    try {
+      const res = await fetch(`${API}/api/admin/calibration-drift/run?days=28`, { method: 'POST', headers: { 'x-cron-secret': adminSecret } });
+      if (st) st.textContent = res.ok ? 'Done.' : `Failed (${res.status})`;
+      await loadCalibration();
     } catch (e) {
       if (st) st.textContent = 'Error: ' + e.message;
     } finally {
