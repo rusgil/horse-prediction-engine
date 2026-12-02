@@ -1459,7 +1459,11 @@
       // cells were green — R2 16% and R4 19% were sub-20% wins). Now 4/6, matching
       // the grid. Sharp/badged races stay counted (isStatsExcluded exempts them).
       const _statsX = r => window.PickCard.isStatsExcluded({ win_probability: r.top_win_probability, is_sharp: r.is_sharp, venue: r._venue || r.venue || (typeof m !== 'undefined' && m ? m.venue : null) });
-      const settledRaces = (races || []).filter(r => isSettled(r) && !_statsX(r));
+      // In Sharp mode the tile tally must count ONLY the Sharp races (the ones the
+      // grid still shows) — otherwise it reports the whole meeting's record (e.g.
+      // "3/8") while the grid shows one Sharp cell and the day strip counts Sharp
+      // only, so the tiles don't sum to the strip.
+      const settledRaces = (races || []).filter(r => isSettled(r) && !_statsX(r) && (!S.sharpOnly || r.is_sharp === true));
       const aWins = settledRaces.filter(r => r.model_correct === true).length;
       const aPlaced = settledRaces.filter(r => r.model_placed === true).length;
       const aConf = Math.round(Math.max(0, ...(races || []).map(r => r.top_win_probability || 0)) * 100);
