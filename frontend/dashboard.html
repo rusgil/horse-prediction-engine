@@ -575,6 +575,7 @@
     activeTab = tab;
     document.getElementById('tabWin').classList.toggle('active', tab === 'win');
     document.getElementById('tabExotic').classList.toggle('active', tab === 'exotic');
+    document.getElementById('tabModelHealth').classList.toggle('active', tab === 'modelhealth');
     document.getElementById('tabReviews').classList.toggle('active', tab === 'reviews');
     document.getElementById('tabQuality').classList.toggle('active', tab === 'quality');
     document.getElementById('tabFollowUps').classList.toggle('active', tab === 'followups');
@@ -584,12 +585,14 @@
     document.getElementById('panelCustomers').style.display = tab === 'customers' ? '' : 'none';
     document.getElementById('panelWin').style.display = tab === 'win' ? '' : 'none';
     document.getElementById('panelExotic').style.display = tab === 'exotic' ? '' : 'none';
+    document.getElementById('panelModelHealth').style.display = tab === 'modelhealth' ? '' : 'none';
     document.getElementById('panelReviews').style.display = tab === 'reviews' ? '' : 'none';
     document.getElementById('panelQuality').style.display = tab === 'quality' ? '' : 'none';
     document.getElementById('panelFollowUps').style.display = tab === 'followups' ? '' : 'none';
     document.getElementById('panelIntegrity').style.display = tab === 'integrity' ? '' : 'none';
     document.getElementById('panelSecurity').style.display = tab === 'security' ? '' : 'none';
     if (tab === 'exotic' && !exoticBacktestLoaded) loadExoticBacktest();
+    if (tab === 'modelhealth' && !modelHealthLoaded) { modelHealthLoaded = true; loadSharpLab(); loadCalibration(); }
     if (tab === 'reviews' && !reviewsLoaded) loadReviews();
     if (tab === 'quality' && !qualityLoaded) loadQuality();
     if (tab === 'followups' && !followUpsLoaded) loadFollowUps();
@@ -1162,6 +1165,7 @@
   }
 
   let exoticBacktestLoaded = false;
+  let modelHealthLoaded = false;
 
   async function loadExoticBacktest() {
     exoticBacktestLoaded = true;
@@ -1487,6 +1491,7 @@
       <div class="model-tabs">
         <button class="model-tab active" id="tabWin" onclick="switchTab('win')">Win &amp; Placement</button>
         <button class="model-tab exotic" id="tabExotic" onclick="switchTab('exotic')">Exotics (beta)</button>
+        <button class="model-tab" id="tabModelHealth" onclick="switchTab('modelhealth')">🩺 Model Health</button>
         <button class="model-tab reviews" id="tabReviews" onclick="switchTab('reviews')">Weekly Reviews</button>
         <button class="model-tab reviews" id="tabQuality" onclick="switchTab('quality')">Morning Report</button>
         <button class="model-tab reviews" id="tabFollowUps" onclick="switchTab('followups')">Follow-Ups</button>
@@ -1496,6 +1501,7 @@
       </div>
       <div id="panelWin">${winContent}</div>
       <div id="panelExotic" style="display:none">${exoContent}</div>
+      <div id="panelModelHealth" style="display:none">${buildModelHealthPanel()}</div>
       <div id="panelReviews" style="display:none">${reviewsContent}</div>
       <div id="panelQuality" style="display:none">${qualityContent}</div>
       <div id="panelFollowUps" style="display:none">${followUpsContent}</div>
@@ -1512,8 +1518,8 @@
     // (Win tab is default) but the table populates underneath so it's
     // ready when the user clicks Exotics.
     loadLabStats();
-    loadSharpLab();
-    loadCalibration();
+    // Sharp Lab + Calibration Drift live in the Model Health tab and lazy-load
+    // on first click (see switchTab) — no eager load needed here.
   }
 
   /* ═══════════════════════════════════════════════════════
@@ -2322,26 +2328,6 @@ export CRON_SECRET='&lt;your CRON_SECRET&gt;'
         </div>
         <div id="labStatsContent" style="font-size:0.78rem;color:var(--text-dim)">Loading stats…</div>
       </div>
-      <div class="section" id="sharpLabSection">
-        <div class="section-title">🎯 Sharp Lab — weekly slice scan
-          <span style="font-size:0.65rem;color:var(--text-dim);font-weight:400;margin-left:8px">best OOS-stable, 5–10/day slice vs the live Sharp gate · runs Sun 6am</span>
-        </div>
-        <div class="action-bar" style="margin:6px 0 10px">
-          <button class="btn teal" id="sharpScanBtn" onclick="runSharpScan()">Run scan now</button>
-          <span class="btn-status" id="sharpScanStatus"></span>
-        </div>
-        <div id="sharpLabContent" style="font-size:0.8rem;color:var(--text-dim)">Loading scan…</div>
-      </div>
-      <div class="section" id="calibrationSection">
-        <div class="section-title">📐 Calibration Drift — predicted vs actual win %
-          <span style="font-size:0.65rem;color:var(--text-dim);font-weight:400;margin-left:8px">ECE trend = model-drift signal · 28-day window · runs Sun 6:30am</span>
-        </div>
-        <div class="action-bar" style="margin:6px 0 10px">
-          <button class="btn teal" id="calibBtn" onclick="runCalibration()">Run snapshot now</button>
-          <span class="btn-status" id="calibStatus"></span>
-        </div>
-        <div id="calibrationContent" style="font-size:0.8rem;color:var(--text-dim)">Loading calibration…</div>
-      </div>
       <div class="action-bar">
         <button class="btn" id="eReenrichBtn" onclick="triggerReenrich('eReenrichBtn', 'exoticStatus')">Re-enrich Today</button>
         <button class="btn" id="eRetrainBtn" onclick="triggerExoticRetrain()">Retrain Exotic Model</button>
@@ -3110,6 +3096,34 @@ export CRON_SECRET='&lt;your CRON_SECRET&gt;'
       console.error('[labStats]', e);
       target.innerHTML = `<div style="color:var(--text-muted)">Could not load — ${escHtml(e.message)}</div>`;
     }
+  }
+
+  /* ═══════════════════════════════════════════════════════
+     MODEL HEALTH TAB  (Sharp Lab + Calibration Drift)
+  ══════════════════════════════════════════════════════════ */
+
+  function buildModelHealthPanel() {
+    return `
+      <div class="section" id="sharpLabSection">
+        <div class="section-title">🎯 Sharp Lab — weekly slice scan
+          <span style="font-size:0.65rem;color:var(--text-dim);font-weight:400;margin-left:8px">best OOS-stable, 5–10/day slice vs the live Sharp gate · runs Sun 6am</span>
+        </div>
+        <div class="action-bar" style="margin:6px 0 10px">
+          <button class="btn teal" id="sharpScanBtn" onclick="runSharpScan()">Run scan now</button>
+          <span class="btn-status" id="sharpScanStatus"></span>
+        </div>
+        <div id="sharpLabContent" style="font-size:0.8rem;color:var(--text-dim)">Loading scan…</div>
+      </div>
+      <div class="section" id="calibrationSection">
+        <div class="section-title">📐 Calibration Drift — predicted vs actual win %
+          <span style="font-size:0.65rem;color:var(--text-dim);font-weight:400;margin-left:8px">ECE trend = model-drift signal · 28-day window · runs Sun 6:30am</span>
+        </div>
+        <div class="action-bar" style="margin:6px 0 10px">
+          <button class="btn teal" id="calibBtn" onclick="runCalibration()">Run snapshot now</button>
+          <span class="btn-status" id="calibStatus"></span>
+        </div>
+        <div id="calibrationContent" style="font-size:0.8rem;color:var(--text-dim)">Loading calibration…</div>
+      </div>`;
   }
 
   /* ── Sharp Lab: weekly slice-scan results ── */
