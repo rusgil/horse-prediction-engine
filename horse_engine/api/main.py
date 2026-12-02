@@ -65,6 +65,7 @@ from horse_engine.models.database import (
     RunnerPredictionHistoryRow,
     PredictionPickChangeRow,
     SharpSliceScanRow,
+    CalibrationSnapshotRow,
     RacePredictionRow,
     WinCalibrationCurveRow,
     init_db,
@@ -4752,6 +4753,11 @@ async def lifespan(app: FastAPI):
     # (after the 2am calibrate / 3am retrain, before the 8am about-stats refresh).
     scheduler.add_job(_scheduled_sharp_slice_scan,
                       CronTrigger(day_of_week="sun", hour=6, minute=0, timezone="Australia/Sydney"))
+    # Weekly calibration-drift snapshot — predicted vs actual win% by band over a
+    # trailing 28d window; ECE trend = the model-drift signal. Sun 6:30am AEST
+    # (just after the slice scan, before the 8am about-stats refresh).
+    scheduler.add_job(_scheduled_calibration_snapshot,
+                      CronTrigger(day_of_week="sun", hour=6, minute=30, timezone="Australia/Sydney"))
     # Every 90s base + 1-60s random delay = 91-150s between fires.
     # The variable interval is deliberate: makes our request pattern less
     # WAF-friendly-to-detect (RA blocked us when we hit them on an exact
@@ -16175,6 +16181,132 @@ async def admin_run_sharp_slice_scan(days: int = Query(180, ge=30, le=365),
     """Run the Sharp-slice scan now (also stores the row). Returns the full scan."""
     _check_admin(x_cron_secret)
     return await _run_sharp_slice_scan(days=days)
+
+
+# ── Calibration-drift monitor (weekly) ──────────────────────────────────────
+# Tracks predicted-vs-actual win% for the model's rank-1 pick, bucketed by
+# confidence band, over a trailing window. ECE (expected calibration error — the
+# n-weighted mean |predicted - actual| across bands) is the headline; its
+# week-over-week trend is the model-drift signal. A well-calibrated model sits at
+# ECE ~2-4pp; a sustained rise means the model's win% no longer means what it
+# says (the failure mode that quietly eroded the old win_prob Sharp gate). Stored
+# weekly so drift shows as a trend, not a one-week wobble.
+_CAL_BANDS = [(0, 10), (10, 20), (20, 30), (30, 40), (40, 50), (50, 101)]
+_CAL_MIN_N = 200          # below this the read is too noisy to judge
+_CAL_ECE_GOOD = 4.0       # <= this pp = well calibrated
+_CAL_ECE_WATCH = 7.0      # <= this pp = watch; above = drift warning
+
+
+def _compute_calibration(picks: list) -> dict:
+    """Reliability of the rank-1 win% vs outcomes. `picks` are the
+    tier-performance-backtest detail rows (win_prob 0-1, won bool)."""
+    def _p(p):
+        v = p.get("win_prob") or 0.0
+        return v if v <= 1 else v / 100.0
+    rows = [p for p in picks if p.get("won") is not None and p.get("win_prob") is not None]
+    n = len(rows)
+    if not n:
+        return {"n": 0, "ece": None, "overconfidence_pp": None, "brier": None, "bands": []}
+    brier = sum((_p(p) - (1.0 if p["won"] else 0.0)) ** 2 for p in rows) / n
+    mean_pred = sum(_p(p) for p in rows) / n * 100
+    mean_act = 100.0 * sum(1 for p in rows if p["won"]) / n
+    ece = 0.0
+    bands = []
+    for lo, hi in _CAL_BANDS:
+        sub = [p for p in rows if lo <= _p(p) * 100 < hi]
+        label = "%d-%d%%" % (lo, hi if hi <= 100 else 100) if hi <= 100 else "%d%%+" % lo
+        if not sub:
+            bands.append({"band": label, "n": 0, "predicted": None, "actual": None, "gap": None})
+            continue
+        pred = sum(_p(p) for p in sub) / len(sub) * 100
+        act = 100.0 * sum(1 for p in sub if p["won"]) / len(sub)
+        ece += (len(sub) / n) * abs(act - pred)
+        bands.append({"band": label, "n": len(sub), "predicted": round(pred, 1),
+                      "actual": round(act, 1), "gap": round(act - pred, 1)})
+    return {"n": n, "ece": round(ece, 2), "overconfidence_pp": round(mean_pred - mean_act, 2),
+            "brier": round(brier, 4), "bands": bands}
+
+
+def _calibration_verdict(ece, n, prior_eces: list):
+    if ece is None or not n or n < _CAL_MIN_N:
+        return "insufficient_data", "only %s settled picks — need >=%d for a stable read" % (n or 0, _CAL_MIN_N)
+    base = "well_calibrated" if ece <= _CAL_ECE_GOOD else "watch" if ece <= _CAL_ECE_WATCH else "drift_warning"
+    if prior_eces:
+        pm = sum(prior_eces) / len(prior_eces)
+        delta = ece - pm
+        trend = "rising" if delta >= 1.0 else "falling" if delta <= -1.0 else "steady"
+        note = "ECE %.1fpp vs prior %d-snapshot avg %.1fpp (%s)" % (ece, len(prior_eces), pm, trend)
+        if base != "drift_warning" and delta >= 2.5 and ece >= 5.0:
+            base, note = "drift_warning", note + " — sustained rise"
+    else:
+        note = "ECE %.1fpp (first snapshot — no trend yet)" % ece
+    return base, note
+
+
+async def _run_calibration_snapshot(days: int = 28) -> dict:
+    """Compute calibration over `days` of settled rank-1 picks + persist a row."""
+    res = await tier_performance_backtest(
+        start=None, end=None, days=days, detail=True, x_cron_secret=settings.cron_secret)
+    cal = _compute_calibration(res.get("picks") or [])
+    async with get_session() as session:
+        prior = (await session.execute(
+            select(CalibrationSnapshotRow.ece)
+            .where(CalibrationSnapshotRow.ece.isnot(None))
+            .order_by(CalibrationSnapshotRow.ran_at.desc()).limit(4)
+        )).scalars().all()
+        verdict, note = _calibration_verdict(cal.get("ece"), cal.get("n"), list(prior))
+        session.add(CalibrationSnapshotRow(
+            window_days=days, n_picks=cal.get("n"), ece=cal.get("ece"),
+            overconfidence_pp=cal.get("overconfidence_pp"), brier=cal.get("brier"),
+            verdict=verdict, drift_note=note, bands_json=json.dumps(cal.get("bands") or []),
+        ))
+        await session.commit()
+    cal["verdict"], cal["drift_note"] = verdict, note
+    return cal
+
+
+async def _scheduled_calibration_snapshot():
+    """Weekly: snapshot calibration + flag drift for the dashboard."""
+    try:
+        cal = await _run_calibration_snapshot(days=28)
+        log.info("[calibration] ece=%s overconf=%s brier=%s verdict=%s n=%s",
+                 cal.get("ece"), cal.get("overconfidence_pp"), cal.get("brier"),
+                 cal.get("verdict"), cal.get("n"))
+    except Exception as e:
+        log.exception("[calibration] weekly snapshot failed: %s", e)
+
+
+def _serialize_calibration_row(r) -> dict:
+    return {
+        "ran_at": r.ran_at.isoformat() if r.ran_at else None,
+        "window_days": r.window_days, "n_picks": r.n_picks, "ece": r.ece,
+        "overconfidence_pp": r.overconfidence_pp, "brier": r.brier,
+        "verdict": r.verdict, "drift_note": r.drift_note,
+        "bands": json.loads(r.bands_json) if r.bands_json else [],
+    }
+
+
+@app.get("/api/admin/calibration-drift")
+async def admin_calibration_drift(history: int = Query(10, ge=1, le=52),
+                                  x_cron_secret: Optional[str] = Header(None)):
+    """Latest calibration snapshot + recent history (for the dashboard trend)."""
+    _check_admin(x_cron_secret)
+    async with get_session() as session:
+        rows = (await session.execute(
+            select(CalibrationSnapshotRow).order_by(CalibrationSnapshotRow.ran_at.desc()).limit(history)
+        )).scalars().all()
+    return {
+        "latest": _serialize_calibration_row(rows[0]) if rows else None,
+        "history": [_serialize_calibration_row(r) for r in rows],
+    }
+
+
+@app.post("/api/admin/calibration-drift/run")
+async def admin_run_calibration_drift(days: int = Query(28, ge=7, le=180),
+                                      x_cron_secret: Optional[str] = Header(None)):
+    """Run the calibration snapshot now (also stores the row)."""
+    _check_admin(x_cron_secret)
+    return await _run_calibration_snapshot(days=days)
 
 
 @app.post("/api/admin/backfill-field-size")
