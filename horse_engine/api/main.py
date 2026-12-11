@@ -3376,7 +3376,12 @@ def _detect_snapshot_distribution_degradation(races: dict) -> tuple[bool, str]:
     but mark it contaminated=True so consumers can filter, and flip the
     model-unstable banner.
     """
-    if not races or len(races) < 5:
+    # Need a substantially-enriched batch to judge: a thin late-day snapshot (a
+    # handful of competitive late country races near the jump) is compressed
+    # without the model being broken, and on 2026-12-11 tripped a 5pm splash on
+    # n=5. Same floor as the 11:45 gate.
+    _min = int(os.environ.get("QGATE_MIN_COMPRESSION_RACES", "15"))
+    if not races or len(races) < _min:
         return False, "too_few_races"
     rank1_probs: list[float] = []
     for _, runners in races.items():
@@ -3385,7 +3390,7 @@ def _detect_snapshot_distribution_degradation(races: dict) -> tuple[bool, str]:
             continue
         top = min(active, key=lambda rr: rr.model_rank or 99)
         rank1_probs.append(float(top.win_probability or 0))
-    if len(rank1_probs) < 5:
+    if len(rank1_probs) < _min:
         return False, "too_few_rank1"
     max_p = max(rank1_probs)
     mean_p = sum(rank1_probs) / len(rank1_probs)
@@ -4123,10 +4128,25 @@ async def _snapshot_prerace_predictions() -> int:
     if degraded:
         log.critical(
             "[snapshot-defense] Distribution DEGRADED for %s (%s) — "
-            "writing rows contaminated=True and flipping banner.",
+            "writing rows contaminated=True; checking full card before banner.",
             today, degraded_reason,
         )
-        await _set_model_unstable_banner_internal(True, f"distribution:{degraded_reason}")
+        # Only raise the USER-FACING splash if the WHOLE card is unhealthy. The
+        # snapshot batch is just the races inside the pre-jump window — a
+        # compressed subset (esp. a late-day tail) is not a broken model. Cross-
+        # check the full card with the same assessor the 11:45 gate / auto-reclear
+        # use, so the banner is consistent and can't flap. Fail-safe: raise if the
+        # card can't be assessed. (Rows are still marked contaminated below.)
+        try:
+            _card = await _assess_card_health(today)
+            _card_unhealthy = not _card.get("healthy", True)
+        except Exception:
+            _card_unhealthy = True
+        if _card_unhealthy:
+            await _set_model_unstable_banner_internal(True, f"distribution:{degraded_reason}")
+        else:
+            log.info("[snapshot-defense] batch compressed (%s) but FULL card healthy "
+                     "— banner NOT raised", degraded_reason)
 
     import uuid as _uuid
     from horse_engine.bets import is_metro_venue
