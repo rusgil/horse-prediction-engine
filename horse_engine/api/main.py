@@ -1581,6 +1581,26 @@ async def _scheduled_final_quality_gate():
         log.exception("[qgate] scheduled run failed: %s", e)
 
 
+async def _scheduled_qgate_reclear():
+    """Hourly through the racing window: if the model_unstable splash is UP,
+    re-assess the (now more fully enriched) card and CLEAR it the moment it reads
+    healthy. Only ever clears — never raises (the 11:45 gate owns raising). Fixes
+    morning false-trips on a thin early sample that otherwise stuck the splash all
+    day (2026-12-11: tripped on n=5, card later healthy at 66 races, splash stuck)."""
+    try:
+        warnings = await _load_site_warnings()
+        if not bool((warnings or {}).get("model_unstable", {}).get("active")):
+            return  # splash not up — nothing to reclear
+        verdict = await _assess_card_health(_today_aest().isoformat())
+        if verdict.get("healthy"):
+            await _set_model_unstable_banner_internal(False, "qgate_autoreclear_healthy")
+            log.info("[qgate-reclear] card healthy (%s) — cleared stale splash", verdict.get("stats"))
+        else:
+            log.info("[qgate-reclear] splash up, card still unhealthy: %s", verdict.get("reasons"))
+    except Exception as e:
+        log.exception("[qgate-reclear] failed: %s", e)
+
+
 async def _dq_ra_vs_sb(race_date: str, client) -> Optional[dict]:
     """Data-quality check for the initial (8:30) enrich: did RA's meeting load
     discover every meeting Sportsbet books for the date? Returns a report dict,
@@ -3416,6 +3436,11 @@ async def _assess_card_health(race_date: str) -> dict:
     # the favourite this often; a high fraction means odds never reached the blend.
     _blind_frac_max = float(os.environ.get("QGATE_MARKET_BLIND_FRACTION", "0.25"))
     _min_priced = int(os.environ.get("QGATE_MIN_PRICED_RACES", "5"))
+    # Compression needs a substantially-enriched card to judge: a thin early-
+    # morning sample (n=5) looks identical to a blind enrich and raised a stale
+    # all-day splash on 2026-12-11 (card later filled to 66 healthy races, max
+    # 76.5%). Require a real sample before firing the flat/compressed signal.
+    _min_compress = int(os.environ.get("QGATE_MIN_COMPRESSION_RACES", "15"))
     reasons: list[str] = []
     stats: dict = {}
 
@@ -3447,7 +3472,7 @@ async def _assess_card_health(race_date: str) -> dict:
     for rid, rs in by_race.items():
         top = max(rs, key=lambda t: t[1])
         rank1_probs.append(top[1])
-    if len(rank1_probs) >= 5:
+    if len(rank1_probs) >= _min_compress:
         max_p = max(rank1_probs)
         mean_p = sum(rank1_probs) / len(rank1_probs)
         std_p = (sum((p - mean_p) ** 2 for p in rank1_probs) / len(rank1_probs)) ** 0.5
@@ -4505,6 +4530,11 @@ async def lifespan(app: FastAPI):
     # first race. The gate self-verifies it ran before the first jump and alerts
     # if not (see _run_final_quality_gate / ran_before_first_race).
     scheduler.add_job(_scheduled_final_quality_gate, CronTrigger(hour=11, minute=45, timezone="Australia/Sydney"))
+    # Auto-reclear a stuck splash: hourly through the racing window, clear the
+    # model_unstable banner once the card reads healthy (never raises — the 11:45
+    # gate owns that). Catches morning false-trips on a thin early sample.
+    scheduler.add_job(_scheduled_qgate_reclear,
+                      CronTrigger(hour="12-21", minute=5, timezone="Australia/Sydney"))
 
     # Edge cache warm-up ticks at strategic times. The continuous prewarm
     # task (`_prewarm_edge_cache` below) refreshes every 60-90s once it
